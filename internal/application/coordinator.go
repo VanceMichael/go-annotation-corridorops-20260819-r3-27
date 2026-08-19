@@ -9,10 +9,7 @@ import (
 	"corridorops/internal/platform/identity"
 	"corridorops/internal/policy"
 	"corridorops/internal/store"
-	"database/sql"
 	"encoding/json"
-	"fmt"
-	"time"
 )
 
 type Coordinator struct {
@@ -59,25 +56,19 @@ var evaluators = map[string]func(policy.Context) (policy.Result, error){
 	"PlanCanClose":                      policy.EvaluatePlanCanClose,
 	"IdempotencyScopeMatches":           policy.EvaluateIdempotencyScopeMatches,
 	"OptimisticVersionMatches":          policy.EvaluateOptimisticVersionMatches,
-	"OutboxRetryIsDue": func(ctx policy.Context) (policy.Result, error) {
-		result, err := policy.EvaluateOutboxRetryIsDue(ctx)
-		if err != nil {
-			return policy.Result{}, err
-		}
-		return result, nil
-	},
-	"RetryDoesNotRepeatCommittedStep": policy.EvaluateRetryDoesNotRepeatCommittedStep,
-	"QueryFilterAndCountMatch":        policy.EvaluateQueryFilterAndCountMatch,
-	"BatchReportsPartialFailure":      policy.EvaluateBatchReportsPartialFailure,
-	"AuditBelongsToTransaction":       policy.EvaluateAuditBelongsToTransaction,
-	"AuditSequenceIsStable":           policy.EvaluateAuditSequenceIsStable,
-	"TenantBoundaryIsPreserved":       policy.EvaluateTenantBoundaryIsPreserved,
-	"ContextDeadlineIsForwarded":      policy.EvaluateContextDeadlineIsForwarded,
-	"RepositoryResultIsIsolated":      policy.EvaluateRepositoryResultIsIsolated,
-	"RecoveredMetadataIsInitialized":  policy.EvaluateRecoveredMetadataIsInitialized,
-	"WorkerStopsOnCancellation":       policy.EvaluateWorkerStopsOnCancellation,
-	"ResourceReleaseIsReported":       policy.EvaluateResourceReleaseIsReported,
-	"DeploymentPriorityIsStable":      policy.EvaluateDeploymentPriorityIsStable,
+	"OutboxRetryIsDue":                  policy.EvaluateOutboxRetryIsDue,
+	"RetryDoesNotRepeatCommittedStep":   policy.EvaluateRetryDoesNotRepeatCommittedStep,
+	"QueryFilterAndCountMatch":          policy.EvaluateQueryFilterAndCountMatch,
+	"BatchReportsPartialFailure":        policy.EvaluateBatchReportsPartialFailure,
+	"AuditBelongsToTransaction":         policy.EvaluateAuditBelongsToTransaction,
+	"AuditSequenceIsStable":             policy.EvaluateAuditSequenceIsStable,
+	"TenantBoundaryIsPreserved":         policy.EvaluateTenantBoundaryIsPreserved,
+	"ContextDeadlineIsForwarded":        policy.EvaluateContextDeadlineIsForwarded,
+	"RepositoryResultIsIsolated":        policy.EvaluateRepositoryResultIsIsolated,
+	"RecoveredMetadataIsInitialized":    policy.EvaluateRecoveredMetadataIsInitialized,
+	"WorkerStopsOnCancellation":         policy.EvaluateWorkerStopsOnCancellation,
+	"ResourceReleaseIsReported":         policy.EvaluateResourceReleaseIsReported,
+	"DeploymentPriorityIsStable":        policy.EvaluateDeploymentPriorityIsStable,
 }
 
 func Rules() []string {
@@ -97,6 +88,21 @@ func (c *Coordinator) Evaluate(ctx context.Context, request DecisionRequest) (De
 	if request.Actor == "" || request.RequestID == "" {
 		return DecisionResponse{}, fault.New(fault.CodeInvalid, "coordinator.evaluate", "actor and request ID are required")
 	}
+	select {
+	case <-ctx.Done():
+		return DecisionResponse{}, fault.Wrap(fault.CodeCanceled, "coordinator.evaluate", "request canceled", ctx.Err())
+	default:
+	}
+	repository := store.NewDecisionRepository(c.DB)
+	if stored, ok, err := repository.Find(ctx, request.Context.TenantID, request.RequestID); err != nil {
+		return DecisionResponse{}, err
+	} else if ok {
+		var result policy.Result
+		if err := json.Unmarshal(stored.Result, &result); err != nil {
+			return DecisionResponse{}, fault.Wrap(fault.CodeInternal, "coordinator.evaluate", "decode replayed result", err)
+		}
+		return DecisionResponse{Rule: stored.Rule, Result: result, AuditID: stored.AuditID, OutboxID: stored.OutboxID}, nil
+	}
 	result, err := evaluator(request.Context)
 	if err != nil {
 		return DecisionResponse{}, err
@@ -104,26 +110,16 @@ func (c *Coordinator) Evaluate(ctx context.Context, request DecisionRequest) (De
 	now := c.Clock.Now().UTC()
 	auditID := c.IDs.New("audit")
 	outboxID := ""
-	err = c.DB.WithTx(ctx, func(tx *sql.Tx) error {
-		detail, _ := json.Marshal(map[string]any{"rule": request.Rule, "allowed": result.Allowed, "code": result.Code})
-		event := audit.Event{ID: auditID, TenantID: request.Context.TenantID, Actor: request.Actor, Action: "policy.evaluate", ObjectType: "policy", ObjectID: request.Rule, RequestID: request.RequestID, Detail: string(detail), Status: audit.StatusRecorded, Version: 1, CreatedAt: now, UpdatedAt: now}
-		raw, _ := json.Marshal(event)
-		if _, err := tx.ExecContext(ctx, `INSERT INTO audit_events(id,tenant_id,data_json,status,version,created_at,updated_at) VALUES(?,?,?,?,?,?,?)`, event.ID, event.TenantID, raw, event.Status, event.Version, now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano)); err != nil {
-			return fmt.Errorf("write audit: %w", err)
-		}
-		if result.Allowed {
-			outboxID = c.IDs.New("job")
-			job := outbox.Job{ID: outboxID, TenantID: request.Context.TenantID, Topic: "policy.allowed", ObjectID: request.Rule, Payload: string(detail), Attempts: 0, AvailableAt: now, Status: outbox.StatusPending, Version: 1, CreatedAt: now, UpdatedAt: now}
-			payload, _ := json.Marshal(job)
-			if _, err := tx.ExecContext(ctx, `INSERT INTO outbox_jobs(id,tenant_id,data_json,status,version,created_at,updated_at) VALUES(?,?,?,?,?,?,?)`, job.ID, job.TenantID, payload, job.Status, job.Version, now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano)); err != nil {
-				return fmt.Errorf("write outbox: %w", err)
-			}
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO request_log(request_id,tenant_id,method,path,outcome,created_at) VALUES(?,?,?,?,?,?)`, request.RequestID, request.Context.TenantID, "POST", "/api/decisions", result.Code, now.Format(time.RFC3339Nano)); err != nil {
-			return fmt.Errorf("write request log: %w", err)
-		}
-		return nil
-	})
+	detail, _ := json.Marshal(map[string]any{"rule": request.Rule, "allowed": result.Allowed, "code": result.Code})
+	event := audit.Event{ID: auditID, TenantID: request.Context.TenantID, Actor: request.Actor, Action: "policy.evaluate", ObjectType: "policy", ObjectID: request.Rule, RequestID: request.RequestID, Detail: string(detail), Status: audit.StatusRecorded, Version: 1, CreatedAt: now, UpdatedAt: now}
+	var job *outbox.Job
+	if result.Allowed {
+		outboxID = c.IDs.New("job")
+		value := outbox.Job{ID: outboxID, TenantID: request.Context.TenantID, Topic: "policy.allowed", ObjectID: request.Rule, Payload: string(detail), Attempts: 0, AvailableAt: now, Status: outbox.StatusPending, Version: 1, CreatedAt: now, UpdatedAt: now}
+		job = &value
+	}
+	resultJSON, _ := json.Marshal(result)
+	err = repository.Persist(ctx, store.DecisionPersistence{TenantID: request.Context.TenantID, RequestID: request.RequestID, Rule: request.Rule, Outcome: result.Code, Result: resultJSON, Audit: event, Outbox: job})
 	if err != nil {
 		return DecisionResponse{}, fault.Wrap(fault.CodeInternal, "coordinator.evaluate", "persist decision", err)
 	}
